@@ -1,0 +1,120 @@
+#pragma once
+#include "backend.hpp"
+#include "capture.hpp"
+#include "config.hpp"
+#include "renderer.hpp"
+#include <xkbcommon/xkbcommon.h>
+
+struct wp_cursor_shape_manager_v1;
+struct wp_cursor_shape_device_v1;
+struct zwlr_layer_shell_v1;
+struct zwlr_layer_surface_v1;
+struct ext_foreign_toplevel_list_v1;
+struct umbriel_toplevel_icon_manager_v1;
+struct umbriel_toplevel_icon_v1;
+struct OutputInfo;
+struct ForeignToplevel;
+struct SwitcherItem;
+
+class Daemon {
+public:
+  explicit Daemon(std::string path);
+  ~Daemon();
+  bool init();
+  int run();
+
+  void on_global(wl_registry *reg, uint32_t name, const char *iface, uint32_t ver);
+  void on_global_remove(uint32_t name);
+  void on_toplevel_added(ext_foreign_toplevel_handle_v1 *handle);
+  void on_seat_caps(uint32_t caps);
+  void on_keymap(uint32_t format, int32_t fd, uint32_t size);
+  void on_kbd_enter();
+  void on_kbd_leave();
+  void on_kbd_key(uint32_t key, uint32_t state);
+  void on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+  void on_ptr_enter(uint32_t serial, double x, double y);
+  void on_ptr_leave();
+  void on_ptr_motion(double x, double y);
+  void on_ptr_button(uint32_t button, uint32_t state);
+  void on_ptr_axis(uint32_t axis, double value);
+  void on_layer_configure(uint32_t serial, uint32_t w, uint32_t h);
+  void on_layer_closed();
+  void on_frame_done();
+
+private:
+  bool init_trigger_socket();
+  void subscribe();
+  void update_windows(bool changed);
+  void on_toplevel_done();
+  void handle_trigger_cmd(char cmd);
+  std::vector<WindowInfo> filtered_windows(bool fallback_all) const;
+  OutputInfo *focused_output() const;
+  void compute_layout();
+  void destroy_item(SwitcherItem &it);
+  void attach(SwitcherItem &it, ForeignToplevel *tl);
+  void resolve_icon(SwitcherItem &it);
+  void open_switcher(bool hold_mode, int step);
+  void sync_items(bool opening = false);
+  void close_switcher(bool confirm);
+  void select_index(int i);
+  void step_selection(int delta);
+  void update_pointer_hover();
+  void apply_cursor_shape();
+  void start_visible_captures();
+  void ensure_toplevel_scale(ForeignToplevel *tl, int win_w);
+  void draw_frame();
+  int timeout() const;
+
+  ConfigFile file_;
+  Config config_;
+  Theme base_theme_;
+  Layout layout_{config_};
+  Renderer renderer_{layout_};
+  wl_display *display_ = nullptr;
+  wl_registry *registry_ = nullptr;
+  wl_compositor *compositor_ = nullptr;
+  wl_seat *seat_ = nullptr;
+  wl_keyboard *keyboard_ = nullptr;
+  wl_pointer *pointer_ = nullptr;
+  wp_cursor_shape_manager_v1 *cursor_shape_mgr_ = nullptr;
+  wp_cursor_shape_device_v1 *cursor_shape_dev_ = nullptr;
+  zwlr_layer_shell_v1 *layer_shell_ = nullptr;
+  ext_foreign_toplevel_list_v1 *toplevel_list_ = nullptr;
+  umbriel_toplevel_icon_manager_v1 *icon_mgr_ = nullptr;
+
+  std::vector<std::unique_ptr<OutputInfo>> outputs_;
+
+  std::vector<std::unique_ptr<ForeignToplevel>> toplevels_;
+  std::unordered_map<wl_output *, std::string> output_names_;
+  wl_output *target_output_ = nullptr;
+  CaptureGlobals cap_globals_;
+  UmbrielIpc ipc_;
+  WlrBackend wlr_;
+  IconCache icons_;
+  wl_surface *surface_ = nullptr;
+  zwlr_layer_surface_v1 *layer_surf_ = nullptr;
+
+  wl_callback *frame_cb_ = nullptr;
+  xkb_context *xkb_ctx_ = nullptr;
+  xkb_keymap *xkb_keymap_ = nullptr;
+  xkb_state *xkb_state_ = nullptr;
+  xkb_mod_index_t alt_mod_idx_ = XKB_MOD_INVALID;
+
+  std::string umbriel_sock_path_;
+  std::string trigger_sock_path_;
+  int trigger_fd_ = -1;
+
+  bool open_ = false;
+  bool hold_mode_ = false;
+  bool configured_ = false;
+  bool saw_kbd_enter_ = false;
+  bool needs_redraw_ = false, capture_arrived_ = false;
+  bool hud_dirty_ = true;
+
+  int desired_w_ = 0, desired_h_ = 0, buf_scale_ = 1, selected_ = 0;
+  bool use_ipc_ = false, running_ = true, output_dirty_ = false;
+  double last_time_ = 0;
+  std::vector<std::unique_ptr<SwitcherItem>> items_;
+  Pointer ptr_;
+  uint32_t ptr_enter_serial_ = 0, cursor_shape_ = 0;
+};

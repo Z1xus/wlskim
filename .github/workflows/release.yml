@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify tag matches version
+        run: |
+          grep -Fq "version: '${GITHUB_REF_NAME#v}'" meson.build
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkgconf wayland-protocols libwayland-bin libwayland-dev \
+            libegl-dev libgles-dev libgbm-dev libdrm-dev libxkbcommon-dev \
+            libpango1.0-dev libcairo2-dev libpng-dev librsvg2-dev
+      - name: Build and package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          meson setup build --buildtype=release --strip --prefix=/usr/local
+          ninja -C build
+          meson install -C build --destdir "$PWD/stage"
+          mkdir -p dist
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -C stage/usr/local -czf "dist/wlskim-${GITHUB_REF_NAME}-linux-${ARCH}.tar.gz" .
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wlskim-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: wlskim-*
+          merge-multiple: true
+          path: dist
+      - name: Publish immutable release
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## $version" '$0 == heading { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          {
+            echo
+            echo "Built from \`$GITHUB_SHA\` in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Verify with \`gh attestation verify <tarball> -R $GITHUB_REPOSITORY\`"
+          } >> notes.md
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false

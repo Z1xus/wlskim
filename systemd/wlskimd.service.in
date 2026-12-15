@@ -1,0 +1,11 @@
+[Unit]
+Description=Wayland live window switcher
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart="@bindir@/wlskimd"
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
