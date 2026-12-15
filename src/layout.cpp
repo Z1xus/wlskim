@@ -245,7 +245,7 @@ void Layout::add_card(int i, Motion &it, int selected, const Pointer &pointer, b
     cards.push_back(c);
   }
 
-  it.live_a = live ? (config.behavior.animations ? std::min(1.f, it.live_a + dt * 5.f) : 1.f) : 0.f;
+  it.live_a = live ? (config.behavior.animations && o >= 1.f ? std::min(1.f, it.live_a + dt * 5.f) : 1.f) : 0.f;
   if (live && it.live_a < 1.f)
     moving = true;
 }
