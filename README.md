@@ -1,3 +1,7 @@
+> [!NOTE]
+> mostly slopped for my personal use, published in case someone else finds it useful<br>
+> i did not care enough to read it, and you may not care enough to run it, which is fine either way
+
 # wlskim
 
 Fast Wayland window switcher with live DMA-BUF previews.
