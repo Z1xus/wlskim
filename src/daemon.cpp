@@ -78,6 +78,8 @@ struct SwitcherItem {
 
 static volatile sig_atomic_t running = 1;
 static void on_signal(int) { running = 0; }
+constexpr double kRepeatInterval = .12;
+
 static double mono_now() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -155,7 +157,7 @@ void kbd_key(void *d, wl_keyboard *, uint32_t, uint32_t, uint32_t k, uint32_t st
 void kbd_mods(void *d, wl_keyboard *, uint32_t, uint32_t dep, uint32_t lat, uint32_t loc, uint32_t grp) {
   static_cast<Daemon *>(d)->on_kbd_mods(dep, lat, loc, grp);
 }
-void kbd_repeat(void *, wl_keyboard *, int32_t, int32_t) {}
+void kbd_repeat(void *d, wl_keyboard *, int32_t, int32_t delay) { static_cast<Daemon *>(d)->on_kbd_repeat_info(delay); }
 const wl_keyboard_listener kKbdListener = {
     .keymap = kbd_keymap,
     .enter = kbd_enter,
@@ -519,8 +521,8 @@ void Daemon::on_keymap(uint32_t format, int32_t fd, uint32_t size) {
 
 void Daemon::on_kbd_enter() { saw_kbd_enter_ = true; }
 void Daemon::on_kbd_leave() {
-
   saw_kbd_enter_ = false;
+  repeat_key_ = 0;
   if (open_ && hold_mode_) {
     close_switcher(false);
   }
@@ -532,12 +534,18 @@ void Daemon::on_kbd_key(uint32_t key, uint32_t state) {
   }
   xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_state_, key + 8);
   if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+    if (key == repeat_key_)
+      repeat_key_ = 0;
     if (hold_mode_ && (sym == XKB_KEY_Alt_L || sym == XKB_KEY_Alt_R)) {
       close_switcher(true);
     }
     return;
   }
   if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+    return;
+  }
+  if (navigate(sym)) {
+    arm_repeat(key);
     return;
   }
   switch (sym) {
@@ -549,6 +557,20 @@ void Daemon::on_kbd_key(uint32_t key, uint32_t state) {
   case XKB_KEY_space:
     close_switcher(true);
     break;
+  default:
+    if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) {
+      int idx = static_cast<int>(sym - XKB_KEY_1);
+      if (idx < static_cast<int>(items_.size())) {
+        selected_ = idx;
+        close_switcher(true);
+      }
+    }
+    break;
+  }
+}
+
+bool Daemon::navigate(xkb_keysym_t sym) {
+  switch (sym) {
   case XKB_KEY_Tab:
   case XKB_KEY_Right:
   case XKB_KEY_l:
@@ -568,15 +590,25 @@ void Daemon::on_kbd_key(uint32_t key, uint32_t state) {
     select_index(layout_.adjacent_row(selected_, 1));
     break;
   default:
-    if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) {
-      int idx = static_cast<int>(sym - XKB_KEY_1);
-      if (idx < static_cast<int>(items_.size())) {
-        selected_ = idx;
-        close_switcher(true);
-      }
-    }
-    break;
+    return false;
   }
+  return true;
+}
+
+void Daemon::arm_repeat(uint32_t key) {
+  repeat_key_ = key;
+  repeat_at_ = mono_now() + repeat_delay_;
+}
+
+void Daemon::fire_repeat() {
+  double now = mono_now();
+  if (!repeat_key_ || now < repeat_at_)
+    return;
+  if (!navigate(xkb_state_key_get_one_sym(xkb_state_, repeat_key_ + 8))) {
+    repeat_key_ = 0;
+    return;
+  }
+  repeat_at_ = now + kRepeatInterval;
 }
 
 void Daemon::on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
@@ -752,10 +784,15 @@ void Daemon::handle_trigger_cmd(char cmd) {
   if (cmd != 'n' && cmd != 'p')
     return;
   int step = (cmd == 'p') ? -1 : 1;
+  // a held shortcut arrives as a fast stream of compositor keybind repeats, so pace it
+  double now = mono_now();
+  bool held = now - last_trigger_ < .1;
+  last_trigger_ = now;
   if (!open_) {
     open_switcher(true, step);
-  } else {
+  } else if (!held || now >= repeat_at_) {
     step_selection(step);
+    repeat_at_ = now + kRepeatInterval;
   }
 }
 
@@ -910,6 +947,7 @@ void Daemon::close_switcher(bool confirm) {
   if (confirm)
     focus = items_[selected_]->info.id;
   open_ = configured_ = capture_arrived_ = needs_redraw_ = false;
+  repeat_key_ = 0;
   ptr_ = {};
   target_output_ = nullptr;
   desired_w_ = desired_h_ = 0;
@@ -1028,14 +1066,13 @@ void Daemon::draw_frame() {
 }
 
 int Daemon::timeout() const {
-  if (!open_ || !configured_ || frame_cb_)
-    return -1;
-  double deadline = 0;
-  for (auto &it : items_) {
-    auto closing = it->motion.closing_since;
-    if (closing > 0 && (!deadline || deadline > closing + .6))
-      deadline = closing + .6;
-  }
+  double deadline = repeat_key_ ? repeat_at_ : 0;
+  if (open_ && configured_ && !frame_cb_)
+    for (auto &it : items_) {
+      auto closing = it->motion.closing_since;
+      if (closing > 0 && (!deadline || deadline > closing + .6))
+        deadline = closing + .6;
+    }
   return deadline ? std::max(0, static_cast<int>(std::ceil((deadline - mono_now()) * 1000))) : -1;
 }
 int Daemon::run() {
@@ -1045,6 +1082,7 @@ int Daemon::run() {
       return 1;
     if (dispatched)
       update_windows(false);
+    fire_repeat();
     if (open_ && configured_ && needs_redraw_ && !frame_cb_)
       draw_frame();
     if (wl_display_prepare_read(display_) != 0)

@@ -32,6 +32,7 @@ public:
   void on_kbd_leave();
   void on_kbd_key(uint32_t key, uint32_t state);
   void on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+  void on_kbd_repeat_info(int32_t delay_ms) { repeat_delay_ = delay_ms / 1000.; }
   void on_ptr_enter(uint32_t serial, double x, double y);
   void on_ptr_leave();
   void on_ptr_motion(double x, double y);
@@ -58,6 +59,9 @@ private:
   void close_switcher(bool confirm);
   void select_index(int i);
   void step_selection(int delta);
+  bool navigate(xkb_keysym_t sym);
+  void arm_repeat(uint32_t key);
+  void fire_repeat();
   void update_pointer_hover();
   void apply_cursor_shape();
   void start_visible_captures();
@@ -117,4 +121,6 @@ private:
   std::vector<std::unique_ptr<SwitcherItem>> items_;
   Pointer ptr_;
   uint32_t ptr_enter_serial_ = 0, cursor_shape_ = 0;
+  uint32_t repeat_key_ = 0;
+  double repeat_at_ = 0, repeat_delay_ = .4, last_trigger_ = 0;
 };
