@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Scroll while Alt+Tab is held
+
 ## 0.1.1
 
 - Show live previews on open without flashing app icons first

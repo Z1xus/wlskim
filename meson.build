@@ -1,4 +1,4 @@
-project('wlskim', 'c', 'cpp', version: '0.1.1', meson_version: '>=1.1',
+project('wlskim', 'c', 'cpp', version: '0.1.2', meson_version: '>=1.1',
   default_options: ['cpp_std=c++20', 'c_std=c11', 'warning_level=2', 'werror=true'])
 
 scanner = find_program('wayland-scanner', native: true)
