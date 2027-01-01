@@ -34,7 +34,8 @@ deps = [
 ]
 executable('wlskim', 'src/cli.c', install: true)
 executable('wlskimd', 'src/main.cpp', 'src/daemon.cpp', 'src/config.cpp',
-  'src/backend_umbriel.cpp', 'src/backend_wlr.cpp', 'src/layout.cpp', 'src/renderer.cpp',
+  'src/backend_umbriel.cpp', 'src/backend_wlr.cpp', 'src/hyprland.cpp', 'src/json_util.cpp', 'src/layout.cpp',
+  'src/renderer.cpp',
   'src/capture.cpp', 'src/icons.cpp', generated, dependencies: deps, install: true)
 
 if get_option('systemd')

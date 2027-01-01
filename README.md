@@ -47,3 +47,5 @@ follow_compositor = true
 ## Compositors
 
 Requires wlr-layer-shell and either Umbriel IPC or wlr-foreign-toplevel-management. Live previews use ext-foreign-toplevel-list, ext-image-capture-source, and ext-image-copy-capture (falling back to icons otherwise).
+
+On Hyprland, workspace scope filtering works without Umbriel by querying Hyprland's IPC. On other compositors, workspace scope falls back to showing all windows unless Umbriel IPC is available.
