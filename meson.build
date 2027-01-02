@@ -4,6 +4,7 @@ project('wlskim', 'c', 'cpp', version: '0.1.3', meson_version: '>=1.1',
 scanner = find_program('wayland-scanner', native: true)
 protocols = dependency('wayland-protocols', version: '>=1.39').get_variable(pkgconfig: 'pkgdatadir')
 xmls = [
+  protocols / 'stable/viewporter/viewporter.xml',
   protocols / 'stable/xdg-shell/xdg-shell.xml',
   protocols / 'stable/linux-dmabuf/linux-dmabuf-v1.xml',
   protocols / 'stable/tablet/tablet-v2.xml',

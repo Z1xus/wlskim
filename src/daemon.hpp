@@ -7,6 +7,11 @@
 
 struct wp_cursor_shape_manager_v1;
 struct wp_cursor_shape_device_v1;
+struct wp_viewporter;
+struct DragProbe;
+struct wl_data_device_manager;
+struct wl_data_device;
+struct wl_data_offer;
 struct zwlr_layer_shell_v1;
 struct zwlr_layer_surface_v1;
 struct ext_foreign_toplevel_list_v1;
@@ -33,17 +38,33 @@ public:
   void on_kbd_key(uint32_t key, uint32_t state);
   void on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
   void on_kbd_repeat_info(int32_t delay_ms) { repeat_delay_ = delay_ms / 1000.; }
-  void on_ptr_enter(uint32_t serial, double x, double y);
-  void on_ptr_leave();
+  void on_ptr_enter(wl_surface *surface, uint32_t serial, double x, double y);
+  void on_ptr_leave(wl_surface *surface);
   void on_ptr_motion(double x, double y);
   void on_ptr_button(uint32_t button, uint32_t state);
   void on_ptr_axis(uint32_t axis, double value);
+  void on_data_offer(wl_data_offer *offer);
+  void on_data_enter(wl_surface *surface, wl_data_offer *offer);
+  void on_data_leave();
+  void on_data_selection(wl_data_offer *offer);
+  void on_probe_closed();
+  void on_probe_frame_done();
   void on_layer_configure(uint32_t serial, uint32_t w, uint32_t h);
   void on_layer_closed();
   void on_frame_done();
 
 private:
+  enum class Mode { Closed, Probing, Keyboard, Drag };
+
+  bool is_open() const { return mode_ == Mode::Keyboard || mode_ == Mode::Drag; }
   bool init_trigger_socket();
+  void ensure_data_device();
+  bool ensure_probe_buffer();
+  bool is_probe(wl_surface *surface) const;
+  void begin_open(bool hold_mode, int step);
+  void cancel_drag_probe();
+  void finish_drag_probe(bool drag_active);
+  void focus_selected();
   void subscribe();
   void update_windows(bool changed);
   void on_toplevel_done();
@@ -54,7 +75,7 @@ private:
   void destroy_item(SwitcherItem &it);
   void attach(SwitcherItem &it, ForeignToplevel *tl);
   void resolve_icon(SwitcherItem &it);
-  void open_switcher(bool hold_mode, int step);
+  void open_switcher(bool hold_mode, int step, bool drag_mode);
   void sync_items(bool opening = false);
   void close_switcher(bool confirm);
   void select_index(int i);
@@ -82,6 +103,13 @@ private:
   wl_pointer *pointer_ = nullptr;
   wp_cursor_shape_manager_v1 *cursor_shape_mgr_ = nullptr;
   wp_cursor_shape_device_v1 *cursor_shape_dev_ = nullptr;
+  wp_viewporter *viewporter_ = nullptr;
+  wl_data_device_manager *data_device_mgr_ = nullptr;
+  wl_data_device *data_device_ = nullptr;
+  wl_data_offer *pending_offer_ = nullptr;
+  wl_data_offer *drag_offer_ = nullptr;
+  wl_buffer *probe_buf_ = nullptr;
+  std::vector<DragProbe> probes_;
   zwlr_layer_shell_v1 *layer_shell_ = nullptr;
   ext_foreign_toplevel_list_v1 *toplevel_list_ = nullptr;
   umbriel_toplevel_icon_manager_v1 *icon_mgr_ = nullptr;
@@ -108,8 +136,12 @@ private:
   std::string trigger_sock_path_;
   int trigger_fd_ = -1;
 
-  bool open_ = false;
+  Mode mode_ = Mode::Closed;
   bool hold_mode_ = false;
+  bool probe_hold_mode_ = false;
+  int probe_step_ = 0;
+  double probe_deadline_ = 0;
+  double drag_hide_at_ = 0;
   bool configured_ = false;
   bool saw_kbd_enter_ = false;
   bool needs_redraw_ = false, capture_arrived_ = false;

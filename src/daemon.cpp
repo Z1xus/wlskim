@@ -7,6 +7,7 @@
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "umbriel-capture-scale-v1-client-protocol.h"
 #include "umbriel-toplevel-icon-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #define namespace wl_namespace
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -27,6 +28,16 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+struct DragProbe {
+  Daemon *daemon = nullptr;
+  wl_buffer *buffer = nullptr;
+  wl_surface *surface = nullptr;
+  wp_viewport *viewport = nullptr;
+  zwlr_layer_surface_v1 *layer = nullptr;
+  wl_callback *frame = nullptr;
+  bool done = false;
+};
 
 struct OutputInfo {
   wl_output *output = nullptr;
@@ -80,6 +91,8 @@ struct SwitcherItem {
 static volatile sig_atomic_t running = 1;
 static void on_signal(int) { running = 0; }
 constexpr double kRepeatInterval = .12;
+constexpr double kDragProbeTimeout = .25;
+constexpr double kDragHideDelay = .85;
 
 static double mono_now() {
   timespec ts{};
@@ -168,10 +181,12 @@ const wl_keyboard_listener kKbdListener = {
     .repeat_info = kbd_repeat,
 };
 
-void ptr_enter(void *d, wl_pointer *, uint32_t serial, wl_surface *, wl_fixed_t sx, wl_fixed_t sy) {
-  static_cast<Daemon *>(d)->on_ptr_enter(serial, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+void ptr_enter(void *d, wl_pointer *, uint32_t serial, wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
+  static_cast<Daemon *>(d)->on_ptr_enter(surface, serial, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
-void ptr_leave(void *d, wl_pointer *, uint32_t, wl_surface *) { static_cast<Daemon *>(d)->on_ptr_leave(); }
+void ptr_leave(void *d, wl_pointer *, uint32_t, wl_surface *surface) {
+  static_cast<Daemon *>(d)->on_ptr_leave(surface);
+}
 void ptr_motion(void *d, wl_pointer *, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
   static_cast<Daemon *>(d)->on_ptr_motion(wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
@@ -198,6 +213,57 @@ constexpr wl_pointer_listener kPtrListener = [] {
   l.axis_discrete = ptr_axis_discrete;
   return l;
 }();
+
+void data_offer(void *d, wl_data_device *, wl_data_offer *offer) { static_cast<Daemon *>(d)->on_data_offer(offer); }
+void data_enter(void *d, wl_data_device *, uint32_t, wl_surface *surface, wl_fixed_t, wl_fixed_t,
+                wl_data_offer *offer) {
+  static_cast<Daemon *>(d)->on_data_enter(surface, offer);
+}
+void data_leave(void *d, wl_data_device *) { static_cast<Daemon *>(d)->on_data_leave(); }
+void data_motion(void *, wl_data_device *, uint32_t, wl_fixed_t, wl_fixed_t) {}
+void data_selection(void *d, wl_data_device *, wl_data_offer *offer) {
+  static_cast<Daemon *>(d)->on_data_selection(offer);
+}
+const wl_data_device_listener kDataDeviceListener = {
+    .data_offer = data_offer,
+    .enter = data_enter,
+    .leave = data_leave,
+    .motion = data_motion,
+    .drop = data_leave,
+    .selection = data_selection,
+};
+
+void probe_frame_done(void *d, wl_callback *cb, uint32_t) {
+  auto &probe = *static_cast<DragProbe *>(d);
+  wl_callback_destroy(cb);
+  probe.frame = nullptr;
+  probe.done = true;
+  probe.daemon->on_probe_frame_done();
+}
+const wl_callback_listener kProbeFrameListener = {.done = probe_frame_done};
+
+void probe_configure(void *d, zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t w, uint32_t h) {
+  auto &probe = *static_cast<DragProbe *>(d);
+  zwlr_layer_surface_v1_ack_configure(layer, serial);
+  wp_viewport_set_destination(probe.viewport, static_cast<int32_t>(std::max(1u, w)),
+                              static_cast<int32_t>(std::max(1u, h)));
+  if (!probe.frame && !probe.done) {
+    probe.frame = wl_surface_frame(probe.surface);
+    if (!probe.frame) {
+      probe.daemon->on_probe_closed();
+      return;
+    }
+    wl_callback_add_listener(probe.frame, &kProbeFrameListener, &probe);
+    wl_surface_attach(probe.surface, probe.buffer, 0, 0);
+    wl_surface_damage(probe.surface, 0, 0, INT32_MAX, INT32_MAX);
+  }
+  wl_surface_commit(probe.surface);
+}
+void probe_closed(void *d, zwlr_layer_surface_v1 *) { static_cast<DragProbe *>(d)->daemon->on_probe_closed(); }
+const zwlr_layer_surface_v1_listener kProbeLayerListener = {
+    .configure = probe_configure,
+    .closed = probe_closed,
+};
 
 void layer_configure(void *d, zwlr_layer_surface_v1 *, uint32_t serial, uint32_t w, uint32_t h) {
   static_cast<Daemon *>(d)->on_layer_configure(serial, w, h);
@@ -345,6 +411,13 @@ void Daemon::on_global(wl_registry *reg, uint32_t name, const char *iface, uint3
   } else if (std::strcmp(iface, wl_seat_interface.name) == 0 && !seat_) {
     seat_ = static_cast<wl_seat *>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 7U)));
     wl_seat_add_listener(seat_, &kSeatListener, this);
+    ensure_data_device();
+  } else if (std::strcmp(iface, wl_data_device_manager_interface.name) == 0 && !data_device_mgr_) {
+    data_device_mgr_ = static_cast<wl_data_device_manager *>(
+        wl_registry_bind(reg, name, &wl_data_device_manager_interface, std::min(ver, 3U)));
+    ensure_data_device();
+  } else if (std::strcmp(iface, wp_viewporter_interface.name) == 0 && !viewporter_) {
+    viewporter_ = static_cast<wp_viewporter *>(wl_registry_bind(reg, name, &wp_viewporter_interface, 1));
   } else if (std::strcmp(iface, wl_output_interface.name) == 0) {
     auto out = std::make_unique<OutputInfo>();
     out->global_name = name;
@@ -409,7 +482,7 @@ void Daemon::on_toplevel_done() {
         handles.push_back(&tl->info);
     wlr_.correlate(handles);
   }
-  if (open_)
+  if (is_open())
     sync_items();
   else {
     const auto &windows = use_ipc_ ? ipc_.windows() : wlr_.windows();
@@ -434,7 +507,7 @@ void Daemon::update_windows(bool changed) {
       changed = true;
   if (changed || output_changed)
     on_toplevel_done();
-  if (open_) {
+  if (is_open()) {
     if (cap_globals_.consume_dirty())
       capture_arrived_ = needs_redraw_ = true;
     for (auto &it : items_)
@@ -524,13 +597,13 @@ void Daemon::on_kbd_enter() { saw_kbd_enter_ = true; }
 void Daemon::on_kbd_leave() {
   saw_kbd_enter_ = false;
   repeat_key_ = 0;
-  if (open_ && hold_mode_) {
+  if (mode_ == Mode::Keyboard && hold_mode_) {
     close_switcher(false);
   }
 }
 
 void Daemon::on_kbd_key(uint32_t key, uint32_t state) {
-  if (!open_ || !xkb_state_) {
+  if (mode_ != Mode::Keyboard || !xkb_state_) {
     return;
   }
   xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_state_, key + 8);
@@ -616,7 +689,7 @@ void Daemon::on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, 
   if (xkb_state_) {
     xkb_state_update_mask(xkb_state_, depressed, latched, locked, 0, 0, group);
   }
-  if (!open_ || !hold_mode_ || !saw_kbd_enter_) {
+  if (mode_ != Mode::Keyboard || !hold_mode_ || !saw_kbd_enter_) {
     return;
   }
   if (alt_mod_idx_ < 32 && (depressed & (1U << alt_mod_idx_)) == 0) {
@@ -647,8 +720,12 @@ void Daemon::update_pointer_hover() {
     needs_redraw_ = true;
 }
 
-void Daemon::on_ptr_enter(uint32_t serial, double x, double y) {
-  if (!open_)
+void Daemon::on_ptr_enter(wl_surface *surface, uint32_t serial, double x, double y) {
+  if (is_probe(surface)) {
+    finish_drag_probe(false);
+    return;
+  }
+  if (mode_ != Mode::Keyboard || surface != surface_)
     return;
   needs_redraw_ = true;
   ptr_enter_serial_ = serial;
@@ -665,8 +742,8 @@ void Daemon::on_ptr_enter(uint32_t serial, double x, double y) {
   }
 }
 
-void Daemon::on_ptr_leave() {
-  if (!open_)
+void Daemon::on_ptr_leave(wl_surface *surface) {
+  if (mode_ != Mode::Keyboard || surface != surface_)
     return;
   needs_redraw_ = true;
   ptr_.inside = false;
@@ -676,13 +753,12 @@ void Daemon::on_ptr_leave() {
 }
 
 void Daemon::on_ptr_motion(double x, double y) {
-  if (!open_) {
+  if (mode_ != Mode::Keyboard || !ptr_.inside) {
     return;
   }
 
   ptr_.x = x;
   ptr_.y = y;
-  ptr_.inside = true;
   ptr_.moved = true;
   update_pointer_hover();
   needs_redraw_ = true;
@@ -691,7 +767,7 @@ void Daemon::on_ptr_motion(double x, double y) {
 }
 
 void Daemon::on_ptr_button(uint32_t button, uint32_t state) {
-  if (!open_ || state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) {
+  if (mode_ != Mode::Keyboard || !ptr_.inside || state != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) {
     return;
   }
   int ci = ptr_.moved ? layout_.hit_test_close(ptr_.x, ptr_.y) : -1;
@@ -718,7 +794,7 @@ void Daemon::on_ptr_button(uint32_t button, uint32_t state) {
 }
 
 void Daemon::on_ptr_axis(uint32_t axis, double value) {
-  if (!open_ || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
+  if (mode_ != Mode::Keyboard || !ptr_.inside || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
     return;
   }
   if (value > 0.0) {
@@ -726,6 +802,151 @@ void Daemon::on_ptr_axis(uint32_t axis, double value) {
   } else if (value < 0.0) {
     step_selection(-1);
   }
+}
+
+void Daemon::ensure_data_device() {
+  if (data_device_ || !data_device_mgr_ || !seat_)
+    return;
+  data_device_ = wl_data_device_manager_get_data_device(data_device_mgr_, seat_);
+  if (data_device_)
+    wl_data_device_add_listener(data_device_, &kDataDeviceListener, this);
+}
+
+bool Daemon::ensure_probe_buffer() {
+  if (probe_buf_)
+    return true;
+  int fd = memfd_create("wlskim-probe", MFD_CLOEXEC);
+  if (fd < 0)
+    return false;
+  if (ftruncate(fd, 4) != 0) {
+    close(fd);
+    return false;
+  }
+  wl_shm_pool *pool = wl_shm_create_pool(cap_globals_.shm, fd, 4);
+  close(fd);
+  if (!pool)
+    return false;
+  probe_buf_ = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(pool);
+  return probe_buf_ != nullptr;
+}
+
+void Daemon::on_data_offer(wl_data_offer *offer) {
+  if (pending_offer_)
+    wl_data_offer_destroy(pending_offer_);
+  pending_offer_ = offer;
+}
+
+void Daemon::on_data_enter(wl_surface *surface, wl_data_offer *offer) {
+  if (offer == pending_offer_)
+    pending_offer_ = nullptr;
+  if (drag_offer_ && drag_offer_ != offer)
+    wl_data_offer_destroy(drag_offer_);
+  drag_offer_ = offer;
+  if (is_probe(surface))
+    finish_drag_probe(true);
+}
+
+void Daemon::on_data_leave() {
+  if (drag_offer_) {
+    wl_data_offer_destroy(drag_offer_);
+    drag_offer_ = nullptr;
+  }
+}
+
+void Daemon::on_data_selection(wl_data_offer *offer) {
+  if (offer == pending_offer_)
+    pending_offer_ = nullptr;
+  if (offer)
+    wl_data_offer_destroy(offer);
+}
+
+bool Daemon::is_probe(wl_surface *surface) const {
+  return std::ranges::find(probes_, surface, &DragProbe::surface) != probes_.end();
+}
+
+void Daemon::begin_open(bool hold_mode, int step) {
+  if (!data_device_ || !viewporter_ || !cap_globals_.shm) {
+    open_switcher(hold_mode, step, false);
+    return;
+  }
+  if (!ensure_probe_buffer()) {
+    std::fprintf(stderr, "wlskimd: cannot create drag probe buffer\n");
+    return;
+  }
+  mode_ = Mode::Probing;
+  probe_hold_mode_ = hold_mode;
+  probe_step_ = step;
+  probe_deadline_ = mono_now() + kDragProbeTimeout;
+  probes_.resize(std::max<size_t>(1, outputs_.size()));
+  for (size_t i = 0; i < probes_.size(); ++i) {
+    auto &probe = probes_[i];
+    probe.daemon = this;
+    probe.buffer = probe_buf_;
+    probe.surface = wl_compositor_create_surface(compositor_);
+    if (probe.surface)
+      probe.viewport = wp_viewporter_get_viewport(viewporter_, probe.surface);
+    if (probe.viewport)
+      probe.layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell_, probe.surface,
+                                                          outputs_.empty() ? nullptr : outputs_[i]->output,
+                                                          ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "wlskim-probe");
+    if (!probe.layer) {
+      cancel_drag_probe();
+      return;
+    }
+    zwlr_layer_surface_v1_set_anchor(probe.layer,
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(probe.layer, -1);
+    zwlr_layer_surface_v1_set_size(probe.layer, 0, 0);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(probe.layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_add_listener(probe.layer, &kProbeLayerListener, &probe);
+    wl_surface_commit(probe.surface);
+  }
+}
+
+void Daemon::on_probe_closed() { cancel_drag_probe(); }
+
+void Daemon::on_probe_frame_done() {
+  if (std::ranges::all_of(probes_, &DragProbe::done))
+    finish_drag_probe(false);
+}
+
+void Daemon::cancel_drag_probe() {
+  for (auto &probe : probes_) {
+    if (probe.frame)
+      wl_callback_destroy(probe.frame);
+    if (probe.layer)
+      zwlr_layer_surface_v1_destroy(probe.layer);
+    if (probe.viewport)
+      wp_viewport_destroy(probe.viewport);
+    if (probe.surface)
+      wl_surface_destroy(probe.surface);
+  }
+  probes_.clear();
+  probe_deadline_ = 0;
+  if (mode_ == Mode::Probing)
+    mode_ = Mode::Closed;
+}
+
+void Daemon::finish_drag_probe(bool drag_active) {
+  bool hold = probe_hold_mode_;
+  int step = probe_step_;
+  cancel_drag_probe();
+  wl_display_flush(display_);
+  open_switcher(hold, step, drag_active);
+}
+
+void Daemon::focus_selected() {
+  if (selected_ < 0 || selected_ >= static_cast<int>(items_.size()))
+    return;
+  const std::string &id = items_[selected_]->info.id;
+  if (id.empty())
+    return;
+  if (use_ipc_)
+    ipc_.focus_window(id);
+  else
+    wlr_.focus_window(id, seat_);
 }
 
 void Daemon::on_layer_configure(uint32_t serial, uint32_t w, uint32_t h) {
@@ -775,11 +996,10 @@ void Daemon::handle_trigger_cmd(char cmd) {
     return;
   }
   if (cmd == 't') {
-    if (open_) {
+    if (mode_ == Mode::Closed)
+      begin_open(false, 1);
+    else
       close_switcher(false);
-    } else {
-      open_switcher(false, 1);
-    }
     return;
   }
   if (cmd != 'n' && cmd != 'p')
@@ -789,8 +1009,13 @@ void Daemon::handle_trigger_cmd(char cmd) {
   double now = mono_now();
   bool held = now - last_trigger_ < .1;
   last_trigger_ = now;
-  if (!open_) {
-    open_switcher(true, step);
+  if (mode_ == Mode::Closed) {
+    begin_open(true, step);
+  } else if (mode_ == Mode::Probing) {
+    if (!held || now >= repeat_at_) {
+      probe_step_ += step;
+      repeat_at_ = now + kRepeatInterval;
+    }
   } else if (!held || now >= repeat_at_) {
     step_selection(step);
     repeat_at_ = now + kRepeatInterval;
@@ -827,14 +1052,14 @@ void Daemon::destroy_item(SwitcherItem &it) {
   renderer_.delete_icon(it.icon_tex);
 }
 
-void Daemon::open_switcher(bool hold_mode, int step) {
+void Daemon::open_switcher(bool hold_mode, int step, bool drag_mode) {
   config_ = file_.reload();
   base_theme_ = config_.theme;
   if (!use_ipc_)
     subscribe();
   if (auto *out = focused_output())
     target_output_ = out->output;
-  hold_mode_ = hold_mode;
+  hold_mode_ = !drag_mode && hold_mode;
   saw_kbd_enter_ = false;
   ptr_ = {};
   cursor_shape_ = 0;
@@ -846,18 +1071,39 @@ void Daemon::open_switcher(bool hold_mode, int step) {
     target_output_ = nullptr;
     return;
   }
-  open_ = true;
+  mode_ = drag_mode ? Mode::Drag : Mode::Keyboard;
+  drag_hide_at_ = drag_mode ? mono_now() + kDragHideDelay : 0;
   last_time_ = mono_now();
   surface_ = wl_compositor_create_surface(compositor_);
+  if (!surface_) {
+    close_switcher(false);
+    return;
+  }
+  if (drag_mode) {
+    wl_region *empty = wl_compositor_create_region(compositor_);
+    if (!empty) {
+      close_switcher(false);
+      return;
+    }
+    wl_surface_set_input_region(surface_, empty);
+    wl_region_destroy(empty);
+  }
   compute_layout();
   layout_.reveal(selected_);
   layout_.scroll = {static_cast<float>(layout_.top_row), 0};
   layer_surf_ =
       zwlr_layer_shell_v1_get_layer_surface(layer_shell_, surface_, target_output_, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
                                             config_.behavior.layer_namespace.c_str());
+  if (!layer_surf_) {
+    close_switcher(false);
+    return;
+  }
   zwlr_layer_surface_v1_set_size(layer_surf_, desired_w_, desired_h_);
   zwlr_layer_surface_v1_set_anchor(layer_surf_, 0);
-  zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surf_, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+  // exclusive keyboard focus cancels an active wlroots data drag on umbriel
+  zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surf_,
+                                                   drag_mode ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+                                                             : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
   zwlr_layer_surface_v1_add_listener(layer_surf_, &kLayerListener, this);
   if (!renderer_.open(surface_, buf_scale_)) {
     std::fprintf(stderr, "wlskimd: cannot create EGL surface\n");
@@ -870,10 +1116,12 @@ void Daemon::open_switcher(bool hold_mode, int step) {
   wl_surface_commit(surface_);
   start_visible_captures();
   needs_redraw_ = hud_dirty_ = true;
+  if (drag_mode)
+    focus_selected();
 }
 
 void Daemon::sync_items(bool opening) {
-  auto windows = filtered_windows(opening);
+  auto windows = filtered_windows(opening || mode_ == Mode::Drag);
   if (windows.empty()) {
     close_switcher(false);
     return;
@@ -951,12 +1199,18 @@ void Daemon::sync_items(bool opening) {
 }
 
 void Daemon::close_switcher(bool confirm) {
-  if (!open_)
+  if (mode_ == Mode::Probing) {
+    cancel_drag_probe();
+    return;
+  }
+  if (!is_open())
     return;
   std::string focus;
-  if (confirm)
+  if (confirm && mode_ == Mode::Keyboard)
     focus = items_[selected_]->info.id;
-  open_ = configured_ = capture_arrived_ = needs_redraw_ = false;
+  mode_ = Mode::Closed;
+  drag_hide_at_ = 0;
+  configured_ = capture_arrived_ = needs_redraw_ = false;
   repeat_key_ = 0;
   ptr_ = {};
   target_output_ = nullptr;
@@ -971,10 +1225,14 @@ void Daemon::close_switcher(bool confirm) {
   layout_.cards.clear();
   cap_globals_.consume_dirty();
   renderer_.close();
-  zwlr_layer_surface_v1_destroy(layer_surf_);
-  layer_surf_ = nullptr;
-  wl_surface_destroy(surface_);
-  surface_ = nullptr;
+  if (layer_surf_) {
+    zwlr_layer_surface_v1_destroy(layer_surf_);
+    layer_surf_ = nullptr;
+  }
+  if (surface_) {
+    wl_surface_destroy(surface_);
+    surface_ = nullptr;
+  }
   wl_display_flush(display_);
   if (!focus.empty()) {
     if (use_ipc_)
@@ -990,6 +1248,10 @@ void Daemon::select_index(int i) {
   layout_.hud = {.5f, 0};
   needs_redraw_ = hud_dirty_ = true;
   start_visible_captures();
+  if (mode_ == Mode::Drag) {
+    drag_hide_at_ = mono_now() + kDragHideDelay;
+    focus_selected();
+  }
 }
 
 void Daemon::step_selection(int delta) {
@@ -1067,6 +1329,10 @@ void Daemon::draw_frame() {
   if (needs_redraw_ || capture_arrived_) {
     capture_arrived_ = false;
     frame_cb_ = wl_surface_frame(surface_);
+    if (!frame_cb_) {
+      close_switcher(false);
+      return;
+    }
     wl_callback_add_listener(frame_cb_, &kFrameDoneListener, this);
   }
   if (!renderer_.present()) {
@@ -1077,11 +1343,19 @@ void Daemon::draw_frame() {
 
 int Daemon::timeout() const {
   double deadline = repeat_key_ ? repeat_at_ : 0;
-  if (open_ && configured_ && !frame_cb_)
+  auto clamp_deadline = [&](double t) {
+    if (t > 0 && (!deadline || deadline > t))
+      deadline = t;
+  };
+  if (mode_ == Mode::Probing)
+    clamp_deadline(probe_deadline_);
+  if (mode_ == Mode::Drag)
+    clamp_deadline(drag_hide_at_);
+  if (is_open() && configured_ && !frame_cb_)
     for (auto &it : items_) {
       auto closing = it->motion.closing_since;
-      if (closing > 0 && (!deadline || deadline > closing + .6))
-        deadline = closing + .6;
+      if (closing > 0)
+        clamp_deadline(closing + .6);
     }
   return deadline ? std::max(0, static_cast<int>(std::ceil((deadline - mono_now()) * 1000))) : -1;
 }
@@ -1093,7 +1367,11 @@ int Daemon::run() {
     if (dispatched)
       update_windows(false);
     fire_repeat();
-    if (open_ && configured_ && needs_redraw_ && !frame_cb_)
+    if (mode_ == Mode::Probing && mono_now() >= probe_deadline_)
+      cancel_drag_probe();
+    if (mode_ == Mode::Drag && mono_now() >= drag_hide_at_)
+      close_switcher(false);
+    if (is_open() && configured_ && needs_redraw_ && !frame_cb_)
       draw_frame();
     if (wl_display_prepare_read(display_) != 0)
       continue;
@@ -1167,6 +1445,30 @@ Daemon::~Daemon() {
     xkb_ctx_ = nullptr;
   }
 
+  if (probe_buf_) {
+    wl_buffer_destroy(probe_buf_);
+    probe_buf_ = nullptr;
+  }
+  if (pending_offer_) {
+    wl_data_offer_destroy(pending_offer_);
+    pending_offer_ = nullptr;
+  }
+  on_data_leave();
+  if (data_device_) {
+    if (wl_data_device_get_version(data_device_) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+      wl_data_device_release(data_device_);
+    else
+      wl_data_device_destroy(data_device_);
+    data_device_ = nullptr;
+  }
+  if (data_device_mgr_) {
+    wl_data_device_manager_destroy(data_device_mgr_);
+    data_device_mgr_ = nullptr;
+  }
+  if (viewporter_) {
+    wp_viewporter_destroy(viewporter_);
+    viewporter_ = nullptr;
+  }
   if (keyboard_) {
     wl_keyboard_destroy(keyboard_);
     keyboard_ = nullptr;
