@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Keep drag-and-drop alive when switching windows
+
 ## 0.1.3
 
 - Filter windows by workspace on Hyprland (Thanks @Jo-Eck)
