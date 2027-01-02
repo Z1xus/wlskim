@@ -689,10 +689,18 @@ void Daemon::on_kbd_mods(uint32_t depressed, uint32_t latched, uint32_t locked, 
   if (xkb_state_) {
     xkb_state_update_mask(xkb_state_, depressed, latched, locked, 0, 0, group);
   }
-  if (mode_ != Mode::Keyboard || !hold_mode_ || !saw_kbd_enter_) {
+  if (!hold_mode_ || alt_mod_idx_ >= 32) {
     return;
   }
-  if (alt_mod_idx_ < 32 && (depressed & (1U << alt_mod_idx_)) == 0) {
+  if (mode_ == Mode::Keyboard) {
+    if (!saw_kbd_enter_)
+      return;
+  } else if (mode_ == Mode::Drag && drag_over_probe_) {
+    drag_hide_at_ = 0;
+  } else {
+    return;
+  }
+  if ((depressed & (1U << alt_mod_idx_)) == 0) {
     close_switcher(true);
   }
 }
@@ -722,7 +730,10 @@ void Daemon::update_pointer_hover() {
 
 void Daemon::on_ptr_enter(wl_surface *surface, uint32_t serial, double x, double y) {
   if (is_probe(surface)) {
-    finish_drag_probe(false);
+    if (mode_ == Mode::Probing)
+      finish_drag_probe(false);
+    else if (mode_ == Mode::Drag)
+      close_switcher(false);
     return;
   }
   if (mode_ != Mode::Keyboard || surface != surface_)
@@ -843,11 +854,16 @@ void Daemon::on_data_enter(wl_surface *surface, wl_data_offer *offer) {
   if (drag_offer_ && drag_offer_ != offer)
     wl_data_offer_destroy(drag_offer_);
   drag_offer_ = offer;
-  if (is_probe(surface))
+  drag_over_probe_ = is_probe(surface);
+  if (mode_ == Mode::Probing && drag_over_probe_)
     finish_drag_probe(true);
 }
 
 void Daemon::on_data_leave() {
+  // umbriel can reset modifiers on leave, including when a drag is cancelled
+  drag_over_probe_ = false;
+  if (mode_ == Mode::Drag && hold_mode_)
+    drag_hide_at_ = mono_now() + kDragHideDelay;
   if (drag_offer_) {
     wl_data_offer_destroy(drag_offer_);
     drag_offer_ = nullptr;
@@ -905,14 +921,14 @@ void Daemon::begin_open(bool hold_mode, int step) {
   }
 }
 
-void Daemon::on_probe_closed() { cancel_drag_probe(); }
+void Daemon::on_probe_closed() { close_switcher(false); }
 
 void Daemon::on_probe_frame_done() {
-  if (std::ranges::all_of(probes_, &DragProbe::done))
+  if (mode_ == Mode::Probing && std::ranges::all_of(probes_, &DragProbe::done))
     finish_drag_probe(false);
 }
 
-void Daemon::cancel_drag_probe() {
+void Daemon::destroy_probes() {
   for (auto &probe : probes_) {
     if (probe.frame)
       wl_callback_destroy(probe.frame);
@@ -924,17 +940,25 @@ void Daemon::cancel_drag_probe() {
       wl_surface_destroy(probe.surface);
   }
   probes_.clear();
+  drag_over_probe_ = false;
   probe_deadline_ = 0;
+}
+
+void Daemon::cancel_drag_probe() {
+  destroy_probes();
   if (mode_ == Mode::Probing)
     mode_ = Mode::Closed;
 }
 
 void Daemon::finish_drag_probe(bool drag_active) {
-  bool hold = probe_hold_mode_;
-  int step = probe_step_;
-  cancel_drag_probe();
-  wl_display_flush(display_);
-  open_switcher(hold, step, drag_active);
+  mode_ = Mode::Closed;
+  probe_deadline_ = 0;
+  // umbriel sends modifiers to the drag target while alt is held
+  if (!drag_active || !probe_hold_mode_) {
+    destroy_probes();
+    wl_display_flush(display_);
+  }
+  open_switcher(probe_hold_mode_, probe_step_, drag_active);
 }
 
 void Daemon::focus_selected() {
@@ -1059,7 +1083,7 @@ void Daemon::open_switcher(bool hold_mode, int step, bool drag_mode) {
     subscribe();
   if (auto *out = focused_output())
     target_output_ = out->output;
-  hold_mode_ = !drag_mode && hold_mode;
+  hold_mode_ = hold_mode;
   saw_kbd_enter_ = false;
   ptr_ = {};
   cursor_shape_ = 0;
@@ -1068,6 +1092,7 @@ void Daemon::open_switcher(bool hold_mode, int step, bool drag_mode) {
   selected_ = step;
   sync_items(true);
   if (items_.empty()) {
+    destroy_probes();
     target_output_ = nullptr;
     return;
   }
@@ -1116,7 +1141,7 @@ void Daemon::open_switcher(bool hold_mode, int step, bool drag_mode) {
   wl_surface_commit(surface_);
   start_visible_captures();
   needs_redraw_ = hud_dirty_ = true;
-  if (drag_mode)
+  if (drag_mode && !hold_mode_)
     focus_selected();
 }
 
@@ -1206,9 +1231,10 @@ void Daemon::close_switcher(bool confirm) {
   if (!is_open())
     return;
   std::string focus;
-  if (confirm && mode_ == Mode::Keyboard)
+  if (confirm && (mode_ == Mode::Keyboard || hold_mode_))
     focus = items_[selected_]->info.id;
   mode_ = Mode::Closed;
+  hold_mode_ = false;
   drag_hide_at_ = 0;
   configured_ = capture_arrived_ = needs_redraw_ = false;
   repeat_key_ = 0;
@@ -1233,6 +1259,7 @@ void Daemon::close_switcher(bool confirm) {
     wl_surface_destroy(surface_);
     surface_ = nullptr;
   }
+  destroy_probes();
   wl_display_flush(display_);
   if (!focus.empty()) {
     if (use_ipc_)
@@ -1248,9 +1275,10 @@ void Daemon::select_index(int i) {
   layout_.hud = {.5f, 0};
   needs_redraw_ = hud_dirty_ = true;
   start_visible_captures();
-  if (mode_ == Mode::Drag) {
+  if (mode_ == Mode::Drag && drag_hide_at_ > 0) {
     drag_hide_at_ = mono_now() + kDragHideDelay;
-    focus_selected();
+    if (!hold_mode_)
+      focus_selected();
   }
 }
 
@@ -1369,8 +1397,8 @@ int Daemon::run() {
     fire_repeat();
     if (mode_ == Mode::Probing && mono_now() >= probe_deadline_)
       cancel_drag_probe();
-    if (mode_ == Mode::Drag && mono_now() >= drag_hide_at_)
-      close_switcher(false);
+    if (mode_ == Mode::Drag && drag_hide_at_ > 0 && mono_now() >= drag_hide_at_)
+      close_switcher(hold_mode_ && drag_over_probe_);
     if (is_open() && configured_ && needs_redraw_ && !frame_cb_)
       draw_frame();
     if (wl_display_prepare_read(display_) != 0)

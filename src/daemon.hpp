@@ -62,6 +62,7 @@ private:
   bool ensure_probe_buffer();
   bool is_probe(wl_surface *surface) const;
   void begin_open(bool hold_mode, int step);
+  void destroy_probes();
   void cancel_drag_probe();
   void finish_drag_probe(bool drag_active);
   void focus_selected();
@@ -138,6 +139,7 @@ private:
 
   Mode mode_ = Mode::Closed;
   bool hold_mode_ = false;
+  bool drag_over_probe_ = false;
   bool probe_hold_mode_ = false;
   int probe_step_ = 0;
   double probe_deadline_ = 0;
