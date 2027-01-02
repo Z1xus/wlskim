@@ -1,16 +1,11 @@
 #include "backend.hpp"
 #include "config.hpp"
 #include "json_util.hpp"
-#include <charconv>
-#include <glib.h>
-#include <string_view>
-#include <sys/time.h>
-
-#include <cctype>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 

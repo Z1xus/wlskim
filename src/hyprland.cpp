@@ -20,6 +20,13 @@ bool connect_socket(const std::string &path, int &fd) {
   fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return false;
+  timeval timeout{0, 50000};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+    close(fd);
+    fd = -1;
+    return false;
+  }
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
@@ -28,9 +35,6 @@ bool connect_socket(const std::string &path, int &fd) {
     fd = -1;
     return false;
   }
-  timeval timeout{1, 0};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   return true;
 }
 
@@ -54,6 +58,10 @@ bool hyprland_ipc(const char *request, std::string &out) {
   std::string_view req(request);
   while (!req.empty()) {
     ssize_t n = send(fd, req.data(), req.size(), MSG_NOSIGNAL);
+    if (n == 0) {
+      close(fd);
+      return false;
+    }
     if (n < 0) {
       if (errno == EINTR)
         continue;
@@ -87,13 +95,22 @@ bool hyprland_ipc(const char *request, std::string &out) {
   return true;
 }
 
+bool read_workspace(const std::string &s, size_t a, size_t b, std::string &out) {
+  int id = 0;
+  if (get_int(s, a, b, "id", id) && id != 0) {
+    out = std::to_string(id);
+    return true;
+  }
+  return get_string(s, a, b, "name", out) && !out.empty();
+}
+
 } // namespace
 
 HyprSnapshot query_hyprland() {
   HyprSnapshot snap;
   std::string active_raw;
   if (!hyprland_ipc("j/activeworkspace", active_raw) ||
-      !get_string(active_raw, 0, active_raw.size(), "name", snap.active_workspace) || snap.active_workspace.empty())
+      !read_workspace(active_raw, 0, active_raw.size(), snap.active_workspace))
     return snap;
 
   std::string clients_raw;
@@ -108,24 +125,25 @@ HyprSnapshot query_hyprland() {
     if (i >= clients_raw.size() || clients_raw[i] != '{')
       break;
     size_t end = skip_json_value(clients_raw, i);
-    HyprClient c;
-    get_string(clients_raw, i, end, "stableId", c.stable_id);
-    get_string(clients_raw, i, end, "class", c.app_id);
-    get_string(clients_raw, i, end, "title", c.title);
-    get_bool(clients_raw, i, end, "focused", c.focused);
-    size_t ws_pos = 0;
-    if (find_key_in_object(clients_raw, i, end, "workspace", ws_pos)) {
-      size_t ws_end = skip_json_value(clients_raw, ws_pos);
-      if (!get_string(clients_raw, ws_pos, ws_end, "name", c.workspace)) {
-        int ws_id = 0;
-        if (get_int(clients_raw, ws_pos, ws_end, "id", ws_id))
-          c.workspace = std::to_string(ws_id);
+    size_t next = skip_ws(clients_raw, end);
+    if (next < clients_raw.size() && clients_raw[next] == ',')
+      ++next;
+    bool mapped = true;
+    if (!get_bool(clients_raw, i, end, "mapped", mapped) || mapped) {
+      HyprClient c;
+      get_string(clients_raw, i, end, "stableId", c.stable_id);
+      get_string(clients_raw, i, end, "class", c.app_id);
+      get_string(clients_raw, i, end, "title", c.title);
+      int focus_history_id = -1;
+      c.focused = get_int(clients_raw, i, end, "focusHistoryID", focus_history_id) && focus_history_id == 0;
+      size_t ws_pos = 0;
+      if (find_key_in_object(clients_raw, i, end, "workspace", ws_pos)) {
+        size_t ws_end = skip_json_value(clients_raw, ws_pos);
+        read_workspace(clients_raw, ws_pos, ws_end, c.workspace);
       }
+      snap.clients.push_back(std::move(c));
     }
-    snap.clients.push_back(std::move(c));
-    i = skip_ws(clients_raw, end);
-    if (i < clients_raw.size() && clients_raw[i] == ',')
-      ++i;
+    i = next;
   }
   snap.ok = true;
   return snap;
@@ -136,7 +154,7 @@ void assign_hyprland_workspaces(std::vector<WindowInfo> &windows, const HyprSnap
     return;
   std::vector<bool> used(snap.clients.size(), false);
 
-  // Hyprland's ext-foreign-toplevel-list identifier is the same stableId reported by its IPC.
+  // hyprland ext-foreign-toplevel-list identifier matches ipc stableId
   for (auto &w : windows) {
     const std::string id = wlr.identifier(w.id);
     if (id.empty())
@@ -168,8 +186,6 @@ void assign_hyprland_workspaces(std::vector<WindowInfo> &windows, const HyprSnap
         score += 4;
       if (c.title == w.title)
         score += 2;
-      if (!need_class && !need_title && score == 0)
-        continue;
       if (c.focused == w.focused)
         score += 1;
       if (score > best_score) {

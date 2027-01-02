@@ -1,9 +1,9 @@
 #include "daemon.hpp"
-#include "hyprland.hpp"
 #include "cursor-shape-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+#include "hyprland.hpp"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "umbriel-capture-scale-v1-client-protocol.h"
 #include "umbriel-toplevel-icon-v1-client-protocol.h"
@@ -800,26 +800,23 @@ void Daemon::handle_trigger_cmd(char cmd) {
 std::vector<WindowInfo> Daemon::filtered_windows(bool fallback_all) const {
   std::vector<WindowInfo> all = use_ipc_ ? ipc_.windows() : wlr_.windows();
   std::string ws;
-  bool can_filter = false;
   if (use_ipc_) {
     ws = ipc_.active_workspace();
-    can_filter = !ws.empty();
   } else if (config_.behavior.scope != "all") {
     HyprSnapshot snap = query_hyprland();
     if (snap.ok && !snap.active_workspace.empty()) {
       assign_hyprland_workspaces(all, snap, wlr_);
-      ws = snap.active_workspace;
-      can_filter = true;
+      ws = std::move(snap.active_workspace);
     }
   }
   std::vector<WindowInfo> filtered;
   for (const auto &w : all) {
-    if (!can_filter || config_.behavior.scope == "all" || w.workspace == ws) {
+    if (config_.behavior.scope == "all" || ws.empty() || w.workspace == ws) {
       filtered.push_back(w);
     }
   }
-  if (filtered.empty() && fallback_all && !can_filter) {
-    filtered = all;
+  if (filtered.empty() && fallback_all) {
+    filtered = std::move(all);
   }
 
   return filtered;

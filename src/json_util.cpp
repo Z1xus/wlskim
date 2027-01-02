@@ -4,7 +4,6 @@
 #include <charconv>
 #include <cstdlib>
 #include <glib.h>
-#include <string_view>
 
 size_t skip_ws(const std::string &s, size_t i) {
   while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
@@ -123,8 +122,7 @@ size_t skip_json_value(const std::string &s, size_t i) {
   return i;
 }
 
-bool find_key_in_object(const std::string &s, size_t obj_start, size_t obj_end, const char *target,
-                               size_t &val_pos) {
+bool find_key_in_object(const std::string &s, size_t obj_start, size_t obj_end, const char *target, size_t &val_pos) {
   size_t i = skip_ws(s, obj_start);
   if (i >= obj_end || s[i] != '{') {
     return false;
