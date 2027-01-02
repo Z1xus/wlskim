@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Filter windows by workspace on Hyprland (Thanks @Jo-Eck)
+
 ## 0.1.2
 
 - Scroll while Alt+Tab is held
